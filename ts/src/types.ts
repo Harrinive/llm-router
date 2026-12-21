@@ -22,6 +22,7 @@ export type ToolCall = {
 export type ChatMessage = {
     role: 'system' | 'user' | 'assistant' | 'tool' | string;
     content: string;
+    reasoning?: string;
     toolCalls?: readonly ToolCall[];
     toolCallId?: string;
     name?: string;
@@ -33,10 +34,12 @@ export type ChatResult = {
     text: string;
     toolCalls: readonly ToolCall[];
     stopReason: StopReason;
+    reasoning?: string;
 };
 
 export type StreamEvent =
     | { type: 'text_delta'; text: string }
+    | { type: 'reasoning_delta'; text: string }
     | { type: 'tool_call'; toolCall: ToolCall }
     | { type: 'done'; result: ChatResult };
 

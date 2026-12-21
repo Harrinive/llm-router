@@ -45,7 +45,16 @@ function isGpt6Luna(model: string): boolean {
     return model === 'gpt-6-luna' || model.startsWith('gpt-6-luna-');
 }
 
-function formatMessages(messages: readonly ChatMessage[]): OpenAiFormattedMessage[] {
+function isDeepSeekReasoner(provider: OpenAiCompatProvider, model: string): boolean {
+    return provider === 'deepseek' && model.includes('reasoner');
+}
+
+function formatMessages(
+    messages: readonly ChatMessage[],
+    provider: OpenAiCompatProvider,
+    model: string
+): OpenAiFormattedMessage[] {
+    const requireToolReasoning = isDeepSeekReasoner(provider, model);
     return messages.map((message) => {
         if (message.role === 'tool') {
             const formatted: OpenAiFormattedMessage = {
@@ -60,7 +69,7 @@ function formatMessages(messages: readonly ChatMessage[]): OpenAiFormattedMessag
         }
 
         if (message.role === 'assistant' && message.toolCalls && message.toolCalls.length > 0) {
-            return {
+            const formatted: OpenAiFormattedMessage = {
                 role: 'assistant',
                 content: message.content.length > 0 ? message.content : null,
                 tool_calls: message.toolCalls.map((toolCall) => ({
@@ -72,12 +81,21 @@ function formatMessages(messages: readonly ChatMessage[]): OpenAiFormattedMessag
                     },
                 })),
             };
+            if (message.reasoning !== undefined) {
+                formatted.reasoning_content = message.reasoning;
+            } else if (requireToolReasoning) {
+                formatted.reasoning_content = '';
+            }
+            return formatted;
         }
 
         const formatted: OpenAiFormattedMessage = {
             role: message.role,
             content: message.content,
         };
+        if (message.role === 'assistant' && message.reasoning !== undefined) {
+            formatted.reasoning_content = message.reasoning;
+        }
         if (message.name) {
             formatted.name = message.name;
         }
@@ -88,7 +106,7 @@ function formatMessages(messages: readonly ChatMessage[]): OpenAiFormattedMessag
 function buildRequestBody(config: OpenAiRequestConfig, stream: boolean): Record<string, unknown> {
     const body: Record<string, unknown> = {
         model: config.model,
-        messages: formatMessages(config.messages),
+        messages: formatMessages(config.messages, config.provider, config.model),
     };
 
     if (config.temperature !== undefined) {
@@ -196,10 +214,14 @@ export async function openAiChatTurn(config: OpenAiRequestConfig): Promise<ChatR
 
     const message = firstChoice.message;
     const text = typeof message.content === 'string' ? message.content : '';
+    const reasoning =
+        typeof message.reasoning_content === 'string' ? message.reasoning_content : undefined;
     const toolCalls = parseResponseToolCalls(message.tool_calls);
     const stopReason = mapStopReason(firstChoice.finish_reason, toolCalls.length > 0);
 
-    return { text, toolCalls, stopReason };
+    return reasoning !== undefined
+        ? { text, toolCalls, stopReason, reasoning }
+        : { text, toolCalls, stopReason };
 }
 
 export async function* openAiStreamChat(config: OpenAiRequestConfig): AsyncGenerator<StreamEvent> {
@@ -222,6 +244,8 @@ export async function* openAiStreamChat(config: OpenAiRequestConfig): AsyncGener
     }
 
     const textParts: string[] = [];
+    const reasoningParts: string[] = [];
+    let sawReasoning = false;
     const toolBuffers = new Map<number, { id: string; name: string; args: string }>();
     let finishReason: unknown;
 
@@ -257,6 +281,14 @@ export async function* openAiStreamChat(config: OpenAiRequestConfig): AsyncGener
 
         const delta = choice.delta;
         if (!isRecord(delta)) continue;
+
+        if (typeof delta.reasoning_content === 'string') {
+            sawReasoning = true;
+            if (delta.reasoning_content.length > 0) {
+                reasoningParts.push(delta.reasoning_content);
+                yield { type: 'reasoning_delta', text: delta.reasoning_content };
+            }
+        }
 
         if (typeof delta.content === 'string' && delta.content.length > 0) {
             textParts.push(delta.content);
@@ -300,12 +332,14 @@ export async function* openAiStreamChat(config: OpenAiRequestConfig): AsyncGener
     }
 
     const stopReason = mapStopReason(finishReason, toolCalls.length > 0);
+    const reasoning = sawReasoning ? reasoningParts.join('') : undefined;
     yield {
         type: 'done',
         result: {
             text: textParts.join(''),
             toolCalls,
             stopReason,
+            ...(reasoning !== undefined ? { reasoning } : {}),
         },
     };
 }

@@ -29,6 +29,7 @@ class ChatMessage:
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str | None = None
     name: str | None = None
+    reasoning: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.tool_calls, tuple):
@@ -40,6 +41,7 @@ class ChatResult:
     text: str
     tool_calls: tuple[ToolCall, ...] = ()
     stop_reason: str | None = None
+    reasoning: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.tool_calls, tuple):
@@ -50,6 +52,12 @@ class ChatResult:
 class TextDeltaEvent:
     text: str
     type: Literal["text_delta"] = "text_delta"
+
+
+@dataclass(frozen=True)
+class ReasoningDeltaEvent:
+    text: str
+    type: Literal["reasoning_delta"] = "reasoning_delta"
 
 
 @dataclass(frozen=True)
@@ -64,7 +72,7 @@ class DoneEvent:
     type: Literal["done"] = "done"
 
 
-StreamEvent = TextDeltaEvent | ToolCallEvent | DoneEvent
+StreamEvent = TextDeltaEvent | ReasoningDeltaEvent | ToolCallEvent | DoneEvent
 
 
 def parse_tool_arguments(raw: Any, tool_name: str) -> dict[str, Any]:

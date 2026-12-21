@@ -304,4 +304,73 @@ describe('OpenAI, DeepSeek, OpenRouter, and openai-compat providers', () => {
             globalThis.fetch = originalFetch;
         }
     });
+
+    it('streams and round-trips reasoning_content for deepseek-reasoner tool loops', async () => {
+        const chunks = [
+            'data: {"choices":[{"delta":{"reasoning_content":"Think first. "},"finish_reason":null}]}\n\n',
+            'data: {"choices":[{"delta":{"reasoning_content":"Call weather tool."},"finish_reason":null}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_r1","function":{"name":"get_weather","arguments":"{\\"city\\":\\"Shanghai\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+            'data: [DONE]\n\n',
+        ];
+        const { fetch, requests } = createMockFetch((_req, index) => {
+            if (index === 0) return createChunkedSseResponse(chunks);
+            return createJsonResponse({
+                choices: [
+                    {
+                        message: {
+                            reasoning_content: 'Summarized.',
+                            content: 'Shanghai is 18C.',
+                        },
+                        finish_reason: 'stop',
+                    },
+                ],
+            });
+        });
+
+        const env = { DEEPSEEK_API_KEY: 'ds-key' };
+        const events: StreamEvent[] = [];
+        for await (const event of streamChat(env, [{ role: 'user', content: 'Shanghai weather?' }], {
+            model: 'deepseek:deepseek-reasoner',
+            tools: [WEATHER_TOOL],
+            fetch,
+        })) {
+            events.push(event);
+        }
+
+        const done = events.find((e) => e.type === 'done');
+        assert.ok(done && done.type === 'done');
+        assert.equal(done.result.reasoning, 'Think first. Call weather tool.');
+        assert.deepEqual(
+            events.filter((e) => e.type === 'reasoning_delta'),
+            [
+                { type: 'reasoning_delta', text: 'Think first. ' },
+                { type: 'reasoning_delta', text: 'Call weather tool.' },
+            ]
+        );
+
+        const turn2 = await completeChatTurn(
+            env,
+            [
+                { role: 'user', content: 'Shanghai weather?' },
+                {
+                    role: 'assistant',
+                    content: '',
+                    reasoning: done.result.reasoning,
+                    toolCalls: done.result.toolCalls,
+                },
+                {
+                    role: 'tool',
+                    toolCallId: 'call_r1',
+                    name: 'get_weather',
+                    content: '{"tempC":18}',
+                },
+            ],
+            { model: 'deepseek:deepseek-reasoner', tools: [WEATHER_TOOL], fetch }
+        );
+
+        assert.equal(turn2.text, 'Shanghai is 18C.');
+        assert.equal(turn2.reasoning, 'Summarized.');
+        const sentMessages = requests[1]?.body.messages as Array<Record<string, unknown>>;
+        assert.equal(sentMessages[1]?.reasoning_content, 'Think first. Call weather tool.');
+    });
 });

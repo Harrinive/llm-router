@@ -11,6 +11,7 @@ from llm_router.messages import (
     ChatMessage,
     ChatResult,
     DoneEvent,
+    ReasoningDeltaEvent,
     StreamEvent,
     TextDeltaEvent,
     ToolCall,
@@ -134,7 +135,9 @@ class OpenAIProvider:
         return OpenAI(**kwargs)
 
     @staticmethod
-    def _format_message(message: ChatMessage) -> dict[str, Any]:
+    def _format_message(
+        message: ChatMessage, *, require_tool_reasoning: bool = False
+    ) -> dict[str, Any]:
         if message.role == "tool":
             payload: dict[str, Any] = {"role": "tool", "content": message.content}
             if message.tool_call_id is not None:
@@ -159,11 +162,17 @@ class OpenAIProvider:
                     for tc in message.tool_calls
                 ],
             }
+            if message.reasoning is not None:
+                payload["reasoning_content"] = message.reasoning
+            elif require_tool_reasoning:
+                payload["reasoning_content"] = ""
             if message.name is not None:
                 payload["name"] = message.name
             return payload
 
         payload = {"role": message.role, "content": message.content}
+        if message.role == "assistant" and message.reasoning is not None:
+            payload["reasoning_content"] = message.reasoning
         if message.name is not None:
             payload["name"] = message.name
         return payload
@@ -191,9 +200,15 @@ class OpenAIProvider:
         temperature: float | None = None,
         stream: bool = False,
     ) -> dict[str, Any]:
+        require_tool_reasoning = (
+            self.spec.provider == "deepseek" and "reasoner" in self.spec.model_id
+        )
         params: dict[str, Any] = {
             "model": self.spec.model_id,
-            "messages": [self._format_message(m) for m in messages],
+            "messages": [
+                self._format_message(m, require_tool_reasoning=require_tool_reasoning)
+                for m in messages
+            ],
         }
         if self.spec.provider == "openai" and self.spec.model_id.startswith("gpt-5"):
             params["max_completion_tokens"] = max_tokens
@@ -231,6 +246,8 @@ class OpenAIProvider:
             message = choice.message
             raw_content = getattr(message, "content", None)
             text = raw_content.strip() if isinstance(raw_content, str) else ""
+            raw_reasoning = getattr(message, "reasoning_content", None)
+            reasoning = raw_reasoning if isinstance(raw_reasoning, str) else None
 
             tool_calls: list[ToolCall] = []
             raw_tool_calls = getattr(message, "tool_calls", None)
@@ -255,7 +272,12 @@ class OpenAIProvider:
             stop_reason = finish_reason if isinstance(finish_reason, str) else None
             if not text and not tool_calls:
                 raise RuntimeError(f"{self._provider_label} returned no text")
-            return ChatResult(text=text, tool_calls=tuple(tool_calls), stop_reason=stop_reason)
+            return ChatResult(
+                text=text,
+                tool_calls=tuple(tool_calls),
+                stop_reason=stop_reason,
+                reasoning=reasoning,
+            )
 
         return retry_with_backoff(
             lambda: call_with_timeout(
@@ -305,6 +327,8 @@ class OpenAIProvider:
     @staticmethod
     def _iter_stream(stream: Any) -> Iterator[StreamEvent]:
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        saw_reasoning = False
         pending_tools: dict[int, dict[str, Any]] = {}
         stop_reason: str | None = None
 
@@ -321,6 +345,13 @@ class OpenAIProvider:
                 delta = getattr(choice, "delta", None)
                 if delta is None:
                     continue
+
+                reasoning_chunk = getattr(delta, "reasoning_content", None)
+                if isinstance(reasoning_chunk, str):
+                    saw_reasoning = True
+                    if reasoning_chunk:
+                        reasoning_parts.append(reasoning_chunk)
+                        yield ReasoningDeltaEvent(text=reasoning_chunk)
 
                 content = getattr(delta, "content", None)
                 if isinstance(content, str) and content:
@@ -372,6 +403,7 @@ class OpenAIProvider:
             text="".join(text_parts),
             tool_calls=tuple(completed_tools),
             stop_reason=stop_reason,
+            reasoning="".join(reasoning_parts) if saw_reasoning else None,
         )
         yield DoneEvent(result=result)
 

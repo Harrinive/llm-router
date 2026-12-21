@@ -11,6 +11,7 @@ from llm_router.messages import (
     ChatMessage,
     ChatResult,
     DoneEvent,
+    ReasoningDeltaEvent,
     TextDeltaEvent,
     ToolCall,
     ToolCallEvent,
@@ -582,3 +583,81 @@ def test_cursor_provider_stream_fallback_and_tools_rejected() -> None:
         TextDeltaEvent(text="cursor reply"),
         DoneEvent(result=ChatResult(text="cursor reply", tool_calls=(), stop_reason=None)),
     ]
+
+
+def test_deepseek_reasoner_reasoning_content_stream_and_round_trip() -> None:
+    provider = OpenAIProvider(ModelSpec("deepseek", "deepseek-reasoner"), api_key="ds-key")
+    chunks = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(reasoning_content="Step 1. ", content=None, tool_calls=None),
+                    finish_reason=None,
+                )
+            ]
+        ),
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(
+                        reasoning_content="Step 2.",
+                        content=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=0,
+                                id="call_r1",
+                                function=SimpleNamespace(name="search", arguments='{"q":"S6"}'),
+                            )
+                        ],
+                    ),
+                    finish_reason="tool_calls",
+                )
+            ]
+        ),
+    ]
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.return_value = iter(chunks)
+
+    with patch.object(provider, "_client", return_value=mock_client):
+        with patch("llm_router.providers.openai.call_with_timeout", side_effect=lambda fn, **_: fn()):
+            with patch("llm_router.providers.openai.retry_with_backoff", side_effect=lambda fn, **_: fn()):
+                events = list(provider.stream_chat([ChatMessage("user", "Check S6")], max_tokens=4096))
+
+    tc = ToolCall(id="call_r1", name="search", arguments={"q": "S6"})
+    assert events == [
+        ReasoningDeltaEvent(text="Step 1. "),
+        ReasoningDeltaEvent(text="Step 2."),
+        ToolCallEvent(tool_call=tc),
+        DoneEvent(
+            result=ChatResult(
+                text="",
+                tool_calls=(tc,),
+                stop_reason="tool_calls",
+                reasoning="Step 1. Step 2.",
+            )
+        ),
+    ]
+
+    mock_client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content="Done.", reasoning_content="Final thought.", tool_calls=None),
+            )
+        ]
+    )
+    with patch.object(provider, "_client", return_value=mock_client):
+        with patch("llm_router.providers.openai.call_with_timeout", side_effect=lambda fn, **_: fn()):
+            with patch("llm_router.providers.openai.retry_with_backoff", side_effect=lambda fn, **_: fn()):
+                res = provider.complete_chat_turn(
+                    [
+                        ChatMessage("user", "Check S6"),
+                        ChatMessage("assistant", "", tool_calls=(tc,), reasoning="Step 1. Step 2."),
+                        ChatMessage("tool", "{}", tool_call_id="call_r1", name="search"),
+                    ],
+                    max_tokens=4096,
+                )
+
+    assert res == ChatResult(text="Done.", tool_calls=(), stop_reason="stop", reasoning="Final thought.")
+    sent = mock_client.chat.completions.create.call_args.kwargs["messages"]
+    assert sent[1]["reasoning_content"] == "Step 1. Step 2."
