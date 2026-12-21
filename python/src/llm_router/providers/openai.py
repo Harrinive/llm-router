@@ -411,12 +411,6 @@ class OpenAIProvider:
         )
 
     def transcribe_audio(self, request: TranscriptionRequest) -> TranscriptionResult:
-        """Transcribe a local audio file through OpenAI's Audio API.
-
-        This is intentionally separate from chat completion: the Audio API accepts
-        a multipart file and has its own response formats and timing options.
-        The returned payload keeps every field from that response.
-        """
         client = self._client()
 
         def _request() -> TranscriptionResult:
