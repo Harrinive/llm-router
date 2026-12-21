@@ -222,7 +222,7 @@ describe('Anthropic provider and Cursor lazy loading', () => {
         await assert.rejects(
             () =>
                 completeChatTurn(
-                    { CURSOR_API_KEY: 'ck', CURSOR_LOCAL_CWD: '/tmp' },
+                    { CURSOR_API_KEY: 'ck', CURSOR_LLM_RUNTIME: 'local', CURSOR_LOCAL_CWD: '/tmp' },
                     [{ role: 'user', content: 'hi' }],
                     { model: 'cursor:composer-2.5' }
                 ),
