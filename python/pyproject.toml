@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-router"
+version = "0.1.0"
+description = "Route chat and JSON LLM calls to Cursor, OpenAI, or Anthropic with retry and timeout"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Danyang Chen", email = "harrinive@gmail.com" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+]
+
+[project.optional-dependencies]
+cursor = ["cursor-sdk"]
+openai = ["openai>=2.0"]
+anthropic = ["anthropic>=0.40"]
+all = ["cursor-sdk", "openai>=2.0", "anthropic>=0.40"]
+dev = ["pytest>=8.0", "pytest-mock>=3.14"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
