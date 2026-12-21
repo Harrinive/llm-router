@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
 
-from llm_router.messages import ChatMessage, messages_to_prompt
-from llm_router.model import ModelSpec
-from llm_router.prompts import DEFAULT_JSON_SYSTEM_PROMPT
+from llm_router.messages import (
+    ChatMessage,
+    ChatResult,
+    DoneEvent,
+    StreamEvent,
+    TextDeltaEvent,
+    ToolDefinition,
+    messages_to_prompt,
+)
+from llm_router.model import API_KEY_ENV_VARS, ModelSpec
 from llm_router.providers.base import LLMProvider
 from llm_router.retry import retry_with_backoff
 from llm_router.timeout import call_with_timeout
@@ -87,16 +93,21 @@ class CursorProvider:
         *,
         model_params: Sequence[Mapping[str, str]] | None = None,
         local_cwd: str | None = None,
+        api_key: str | None = None,
     ) -> None:
         self.spec = spec
         self.model_params = list(model_params or [])
         self.local_cwd = local_cwd or os.environ.get("CURSOR_LOCAL_CWD", str(_PACKAGE_ROOT))
+        self._explicit_api_key = api_key
 
     def _api_key(self) -> str:
-        api_key = os.environ.get("CURSOR_API_KEY")
-        if not api_key:
-            raise RuntimeError("CURSOR_API_KEY is required for Cursor models.")
-        return api_key
+        if self._explicit_api_key:
+            return self._explicit_api_key
+        for env_var in API_KEY_ENV_VARS["cursor"]:
+            value = os.environ.get(env_var)
+            if value:
+                return value
+        raise RuntimeError("CURSOR_API_KEY is required for Cursor models.")
 
     def _build_agent_options(self):
         from cursor_sdk import AgentOptions, CloudAgentOptions, CloudRepository, LocalAgentOptions
@@ -160,6 +171,42 @@ class CursorProvider:
             prompt = f"{prompt}\n\n(Please keep the response under roughly {max_tokens} tokens.)"
         return self._run(prompt)
 
+    def complete_chat_turn(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        max_tokens: int = 2048,
+        tools: Sequence[ToolDefinition] = (),
+        temperature: float | None = None,
+    ) -> ChatResult:
+        if tools:
+            raise ValueError("Tool calling is not supported by provider 'cursor'.")
+        text = self.complete_chat(messages, max_tokens=max_tokens)
+        return ChatResult(text=text, tool_calls=(), stop_reason=None)
+
+    def stream_chat(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        max_tokens: int = 2048,
+        tools: Sequence[ToolDefinition] = (),
+        temperature: float | None = None,
+    ) -> Iterator[StreamEvent]:
+        if tools:
+            raise ValueError("Tool calling is not supported by provider 'cursor'.")
+
+        def _events() -> Iterator[StreamEvent]:
+            result = self.complete_chat_turn(
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+            if result.text:
+                yield TextDeltaEvent(text=result.text)
+            yield DoneEvent(result=result)
+
+        return _events()
+
     def complete_json(self, user_parts: Sequence[str], *, system_prompt: str) -> str:
         prompt = system_prompt + "\n\n" + "\n\n".join(user_parts)
         return self._run(prompt)
@@ -169,6 +216,7 @@ def build_cursor_provider(
     spec: ModelSpec,
     *,
     model_params: Sequence[Mapping[str, str]] | None = None,
+    api_key: str | None = None,
 ) -> LLMProvider:
     params = list(model_params or _parse_model_params(os.environ.get("AI_MODEL_PARAMS")))
-    return CursorProvider(spec, model_params=params)
+    return CursorProvider(spec, model_params=params, api_key=api_key)

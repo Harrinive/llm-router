@@ -1,19 +1,62 @@
-export type LlmProvider = 'openai' | 'anthropic' | 'cursor';
+export type LlmProvider =
+    | 'openai'
+    | 'anthropic'
+    | 'cursor'
+    | 'gemini'
+    | 'deepseek'
+    | 'openrouter'
+    | 'openai-compat';
+
+export type ToolDefinition = {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+};
+
+export type ToolCall = {
+    id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+};
 
 export type ChatMessage = {
-    role: 'system' | 'user' | 'assistant' | string;
+    role: 'system' | 'user' | 'assistant' | 'tool' | string;
     content: string;
+    toolCalls?: readonly ToolCall[];
+    toolCallId?: string;
+    name?: string;
 };
+
+export type StopReason = 'stop' | 'tool_calls' | 'length' | 'unknown';
+
+export type ChatResult = {
+    text: string;
+    toolCalls: readonly ToolCall[];
+    stopReason: StopReason;
+};
+
+export type StreamEvent =
+    | { type: 'text_delta'; text: string }
+    | { type: 'tool_call'; toolCall: ToolCall }
+    | { type: 'done'; result: ChatResult };
 
 export type ModelSpec = {
     provider: LlmProvider;
     modelId: string;
 };
 
-/** Env slice used by llm-router — extractable without app config types. */
 export type LlmRouterEnv = {
     OPENAI_API_KEY?: string;
+    OPENAI_BASE_URL?: string;
     ANTHROPIC_API_KEY?: string;
+    GEMINI_API_KEY?: string;
+    GOOGLE_API_KEY?: string;
+    DEEPSEEK_API_KEY?: string;
+    DEEPSEEK_BASE_URL?: string;
+    OPENROUTER_API_KEY?: string;
+    OPENROUTER_BASE_URL?: string;
+    OPENAI_COMPAT_API_KEY?: string;
+    OPENAI_COMPAT_BASE_URL?: string;
     CURSOR_API_KEY?: string;
     CURSOR_LLM_RUNTIME?: string;
     CURSOR_CLOUD_REPO?: string;
@@ -25,4 +68,10 @@ export type LlmRouterEnv = {
 export type CompleteChatOptions = {
     model?: string;
     maxTokens?: number;
+    temperature?: number;
+    tools?: readonly ToolDefinition[];
+    baseUrl?: string;
+    apiKey?: string;
+    fetch?: typeof globalThis.fetch;
+    signal?: AbortSignal;
 };

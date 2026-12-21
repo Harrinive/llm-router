@@ -4,13 +4,30 @@ export function messagesToPrompt(messages: readonly ChatMessage[]): string {
     const parts: string[] = [];
     for (const message of messages) {
         const content = message.content.trim();
-        if (!content) continue;
         if (message.role === 'system') {
-            parts.push(`[System instructions]\n${content}`);
+            if (content) {
+                parts.push(`[System instructions]\n${content}`);
+            }
         } else if (message.role === 'user') {
-            parts.push(content);
+            if (content) {
+                parts.push(content);
+            }
         } else {
-            parts.push(`[${message.role}]\n${content}`);
+            const bodyParts: string[] = [];
+            if (content) {
+                bodyParts.push(content);
+            }
+            if (message.toolCalls) {
+                for (const toolCall of message.toolCalls) {
+                    const sortedArgs = Object.fromEntries(
+                        Object.entries(toolCall.arguments).sort(([a], [b]) => a.localeCompare(b))
+                    );
+                    bodyParts.push(`[tool_call:${toolCall.name}(${JSON.stringify(sortedArgs)})]`);
+                }
+            }
+            if (bodyParts.length > 0) {
+                parts.push(`[${message.role}]\n${bodyParts.join('\n')}`);
+            }
         }
     }
     return parts.join('\n\n');

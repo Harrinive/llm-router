@@ -14,5 +14,9 @@ venv/
 !.env.example
 node_modules/
 !packages/design-tokens/package-lock.json
+# TypeScript
+node_modules/
+ts/dist/
+ts/build/
 .DS_Store
 *.tmp

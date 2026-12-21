@@ -1,29 +1,38 @@
 import type { LlmProvider, ModelSpec } from './types.js';
 
-const CURSOR_PREFIXES = ['composer-', 'auto'] as const;
-const ANTHROPIC_PREFIXES = ['claude-'] as const;
+const PROVIDER_ALIASES: ReadonlyMap<string, LlmProvider> = new Map([
+    ['openai', 'openai'],
+    ['anthropic', 'anthropic'],
+    ['claude', 'anthropic'],
+    ['cursor', 'cursor'],
+    ['gemini', 'gemini'],
+    ['google', 'gemini'],
+    ['deepseek', 'deepseek'],
+    ['openrouter', 'openrouter'],
+    ['openai-compat', 'openai-compat'],
+    ['openai_compat', 'openai-compat'],
+    ['compat', 'openai-compat'],
+]);
+
+const BARE_MODEL_RULES: ReadonlyArray<{
+    readonly provider: LlmProvider;
+    readonly match: (lowered: string) => boolean;
+}> = [
+    { provider: 'cursor', match: (s) => s === 'auto' || s.startsWith('composer-') },
+    { provider: 'anthropic', match: (s) => s.startsWith('claude-') },
+    { provider: 'gemini', match: (s) => s.startsWith('gemini-') },
+    { provider: 'deepseek', match: (s) => s.startsWith('deepseek-') },
+];
 
 function normalizeProviderKey(providerKey: string): LlmProvider {
     const lowered = providerKey.trim().toLowerCase();
-    if (lowered === 'openai' || lowered === 'cursor') {
-        return lowered;
-    }
-    if (lowered === 'anthropic' || lowered === 'claude') {
-        return 'anthropic';
+    const resolved = PROVIDER_ALIASES.get(lowered);
+    if (resolved) {
+        return resolved;
     }
     throw new Error(
-        `Unknown model provider ${providerKey}. Use openai:, cursor:, anthropic:, or claude:.`
+        `Unknown model provider ${providerKey}. Use openai:, anthropic:, claude:, cursor:, gemini:, google:, deepseek:, openrouter:, openai-compat:, openai_compat:, or compat:.`
     );
-}
-
-function isCursorModelId(modelId: string): boolean {
-    const lowered = modelId.toLowerCase();
-    return lowered === 'auto' || CURSOR_PREFIXES.some((prefix) => lowered.startsWith(prefix));
-}
-
-function isAnthropicModelId(modelId: string): boolean {
-    const lowered = modelId.toLowerCase();
-    return ANTHROPIC_PREFIXES.some((prefix) => lowered.startsWith(prefix));
 }
 
 export function parseModel(raw: string): ModelSpec {
@@ -32,8 +41,8 @@ export function parseModel(raw: string): ModelSpec {
         throw new Error('Model id must be a non-empty string.');
     }
 
-    if (text.includes(':')) {
-        const colon = text.indexOf(':');
+    const colon = text.indexOf(':');
+    if (colon !== -1) {
         const prefix = text.slice(0, colon);
         const modelId = text.slice(colon + 1).trim();
         if (!modelId) {
@@ -42,11 +51,11 @@ export function parseModel(raw: string): ModelSpec {
         return { provider: normalizeProviderKey(prefix), modelId };
     }
 
-    if (isCursorModelId(text)) {
-        return { provider: 'cursor', modelId: text };
-    }
-    if (isAnthropicModelId(text)) {
-        return { provider: 'anthropic', modelId: text };
+    const lowered = text.toLowerCase();
+    for (const rule of BARE_MODEL_RULES) {
+        if (rule.match(lowered)) {
+            return { provider: rule.provider, modelId: text };
+        }
     }
     return { provider: 'openai', modelId: text };
 }

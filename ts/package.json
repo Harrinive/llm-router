@@ -1,0 +1,40 @@
+{
+  "name": "@harrinive/llm-router",
+  "version": "0.2.0",
+  "description": "Multi-provider LLM router for Cloudflare Workers and Node.js",
+  "license": "MIT",
+  "author": "Danyang Chen <harrinive@gmail.com>",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "peerDependencies": {
+    "@cursor/sdk": "*"
+  },
+  "peerDependenciesMeta": {
+    "@cursor/sdk": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "rm -rf dist && tsc",
+    "test": "rm -rf build && tsc -p tsconfig.test.json && node --test \"build/*.test.js\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

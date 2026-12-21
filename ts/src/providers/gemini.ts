@@ -1,0 +1,301 @@
+import { isRecord, parseSseStream, stripTrailingSlashes } from '../sse.js';
+import type {
+    ChatMessage,
+    ChatResult,
+    StopReason,
+    StreamEvent,
+    ToolCall,
+    ToolDefinition,
+} from '../types.js';
+
+export type GeminiRequestConfig = {
+    apiKey: string;
+    baseUrl?: string;
+    model: string;
+    messages: readonly ChatMessage[];
+    maxTokens?: number;
+    temperature?: number;
+    tools?: readonly ToolDefinition[];
+    fetchImpl: typeof globalThis.fetch;
+    signal?: AbortSignal;
+};
+
+type GeminiContent = {
+    role: 'user' | 'model';
+    parts: Record<string, unknown>[];
+};
+
+const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
+
+function buildEndpoint(baseUrl: string | undefined, model: string, stream: boolean): string {
+    const base = stripTrailingSlashes(baseUrl?.trim() || DEFAULT_GEMINI_BASE_URL);
+    const prefix = base.endsWith('/v1beta') ? base : `${base}/v1beta`;
+    const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+    return `${prefix}/models/${encodeURIComponent(model)}:${action}`;
+}
+
+function parseFunctionResponsePayload(content: string): Record<string, unknown> {
+    const trimmed = content.trim();
+    if (trimmed) {
+        try {
+            const parsed: unknown = JSON.parse(trimmed);
+            if (isRecord(parsed)) {
+                return parsed;
+            }
+        } catch {
+            return { result: content };
+        }
+    }
+    return { result: content };
+}
+
+function appendGeminiParts(
+    contents: GeminiContent[],
+    role: 'user' | 'model',
+    parts: Record<string, unknown>[]
+): void {
+    if (parts.length === 0) return;
+    const previous = contents[contents.length - 1];
+    if (previous && previous.role === role) {
+        previous.parts.push(...parts);
+    } else {
+        contents.push({ role, parts });
+    }
+}
+
+function buildRequestBody(config: GeminiRequestConfig): Record<string, unknown> {
+    const systemParts: string[] = [];
+    const contents: GeminiContent[] = [];
+    const toolCallIdToName = new Map<string, string>();
+
+    for (const message of config.messages) {
+        if (message.role === 'system') {
+            const trimmed = message.content.trim();
+            if (trimmed) systemParts.push(trimmed);
+            continue;
+        }
+
+        if (message.role === 'assistant') {
+            const parts: Record<string, unknown>[] = [];
+            if (message.content.length > 0) {
+                parts.push({ text: message.content });
+            }
+            if (message.toolCalls) {
+                for (const toolCall of message.toolCalls) {
+                    toolCallIdToName.set(toolCall.id, toolCall.name);
+                    parts.push({
+                        functionCall: {
+                            name: toolCall.name,
+                            args: toolCall.arguments,
+                        },
+                    });
+                }
+            }
+            appendGeminiParts(contents, 'model', parts);
+            continue;
+        }
+
+        if (message.role === 'tool') {
+            const name =
+                message.name ||
+                (message.toolCallId ? toolCallIdToName.get(message.toolCallId) : undefined) ||
+                'tool';
+            appendGeminiParts(contents, 'user', [
+                {
+                    functionResponse: {
+                        name,
+                        response: parseFunctionResponsePayload(message.content),
+                    },
+                },
+            ]);
+            continue;
+        }
+
+        const text =
+            message.role === 'user' ? message.content : `[${message.role}]\n${message.content}`;
+        appendGeminiParts(contents, 'user', [{ text }]);
+    }
+
+    const body: Record<string, unknown> = { contents };
+
+    if (systemParts.length > 0) {
+        body.systemInstruction = {
+            parts: [{ text: systemParts.join('\n\n') }],
+        };
+    }
+
+    if (config.tools && config.tools.length > 0) {
+        body.tools = [
+            {
+                functionDeclarations: config.tools.map((tool) => ({
+                    name: tool.name,
+                    description: tool.description,
+                    parameters: tool.parameters,
+                })),
+            },
+        ];
+    }
+
+    if (config.maxTokens !== undefined || config.temperature !== undefined) {
+        const generationConfig: Record<string, unknown> = {};
+        if (config.maxTokens !== undefined) {
+            generationConfig.maxOutputTokens = config.maxTokens;
+        }
+        if (config.temperature !== undefined) {
+            generationConfig.temperature = config.temperature;
+        }
+        body.generationConfig = generationConfig;
+    }
+
+    return body;
+}
+
+function mapStopReason(finishReason: unknown, hasToolCalls: boolean): StopReason {
+    if (finishReason === 'MAX_TOKENS') return 'length';
+    if (hasToolCalls) return 'tool_calls';
+    if (finishReason === 'STOP') return 'stop';
+    return 'unknown';
+}
+
+function extractCandidateDelta(
+    payload: unknown,
+    toolCallCounter: { value: number }
+): { texts: string[]; toolCalls: ToolCall[]; finishReason?: unknown } {
+    if (!isRecord(payload)) {
+        return { texts: [], toolCalls: [] };
+    }
+    if (isRecord(payload.error)) {
+        const errMsg =
+            typeof payload.error.message === 'string'
+                ? payload.error.message
+                : JSON.stringify(payload.error);
+        throw new Error(`Gemini error: ${errMsg}`);
+    }
+    if (!Array.isArray(payload.candidates) || payload.candidates.length === 0) {
+        return { texts: [], toolCalls: [] };
+    }
+
+    const candidate: unknown = payload.candidates[0];
+    if (!isRecord(candidate)) {
+        return { texts: [], toolCalls: [] };
+    }
+
+    const texts: string[] = [];
+    const toolCalls: ToolCall[] = [];
+    const content = candidate.content;
+
+    if (isRecord(content) && Array.isArray(content.parts)) {
+        for (const part of content.parts) {
+            if (!isRecord(part)) continue;
+            if (part.thought !== true && typeof part.text === 'string' && part.text.length > 0) {
+                texts.push(part.text);
+            }
+            if (isRecord(part.functionCall)) {
+                const fc = part.functionCall;
+                if (typeof fc.name === 'string' && fc.name) {
+                    const id =
+                        typeof fc.id === 'string' && fc.id.length > 0
+                            ? fc.id
+                            : `gemini_call_${toolCallCounter.value}`;
+                    toolCallCounter.value += 1;
+                    const args = isRecord(fc.args) ? fc.args : {};
+                    toolCalls.push({ id, name: fc.name, arguments: args });
+                }
+            }
+        }
+    }
+
+    return {
+        texts,
+        toolCalls,
+        finishReason: candidate.finishReason,
+    };
+}
+
+export async function geminiChatTurn(config: GeminiRequestConfig): Promise<ChatResult> {
+    const url = buildEndpoint(config.baseUrl, config.model, false);
+    const response = await config.fetchImpl(url, {
+        method: 'POST',
+        headers: {
+            'x-goog-api-key': config.apiKey,
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(buildRequestBody(config)),
+        signal: config.signal,
+    });
+
+    if (!response.ok) {
+        throw new Error(`Gemini request failed (${response.status}): ${await response.text()}`);
+    }
+
+    const payload: unknown = await response.json();
+    const counter = { value: 0 };
+    const { texts, toolCalls, finishReason } = extractCandidateDelta(payload, counter);
+
+    return {
+        text: texts.join(''),
+        toolCalls,
+        stopReason: mapStopReason(finishReason, toolCalls.length > 0),
+    };
+}
+
+export async function* geminiStreamChat(config: GeminiRequestConfig): AsyncGenerator<StreamEvent> {
+    const url = buildEndpoint(config.baseUrl, config.model, true);
+    const response = await config.fetchImpl(url, {
+        method: 'POST',
+        headers: {
+            'x-goog-api-key': config.apiKey,
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(buildRequestBody(config)),
+        signal: config.signal,
+    });
+
+    if (!response.ok) {
+        throw new Error(`Gemini request failed (${response.status}): ${await response.text()}`);
+    }
+
+    if (!response.body) {
+        throw new Error('Gemini returned an empty stream body.');
+    }
+
+    const textParts: string[] = [];
+    const allToolCalls: ToolCall[] = [];
+    const counter = { value: 0 };
+    let finishReason: unknown;
+
+    for await (const sse of parseSseStream(response.body)) {
+        const trimmed = sse.data.trim();
+        if (!trimmed) continue;
+
+        let payload: unknown;
+        try {
+            payload = JSON.parse(trimmed);
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            throw new Error(`Gemini stream emitted invalid JSON: ${message}`);
+        }
+
+        const delta = extractCandidateDelta(payload, counter);
+        if (delta.finishReason !== undefined && delta.finishReason !== null) {
+            finishReason = delta.finishReason;
+        }
+        for (const text of delta.texts) {
+            textParts.push(text);
+            yield { type: 'text_delta', text };
+        }
+        for (const toolCall of delta.toolCalls) {
+            allToolCalls.push(toolCall);
+            yield { type: 'tool_call', toolCall };
+        }
+    }
+
+    yield {
+        type: 'done',
+        result: {
+            text: textParts.join(''),
+            toolCalls: allToolCalls,
+            stopReason: mapStopReason(finishReason, allToolCalls.length > 0),
+        },
+    };
+}
