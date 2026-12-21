@@ -279,4 +279,29 @@ describe('OpenAI, DeepSeek, OpenRouter, and openai-compat providers', () => {
             /empty response/
         );
     });
+
+    it('invokes globalThis.fetch with globalThis receiver for Cloudflare Workers compatibility', async () => {
+        const originalFetch = globalThis.fetch;
+        globalThis.fetch = function (this: unknown) {
+            if (this !== globalThis) {
+                throw new TypeError('Illegal invocation');
+            }
+            return Promise.resolve(
+                createJsonResponse({
+                    choices: [{ message: { content: 'bound ok' }, finish_reason: 'stop' }],
+                })
+            );
+        } as typeof globalThis.fetch;
+
+        try {
+            const text = await completeChat(
+                { OPENAI_COMPAT_BASE_URL: 'http://127.0.0.1:9999/v1' },
+                [{ role: 'user', content: 'ping' }],
+                { model: 'openai-compat:local' }
+            );
+            assert.equal(text, 'bound ok');
+        } finally {
+            globalThis.fetch = originalFetch;
+        }
+    });
 });

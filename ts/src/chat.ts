@@ -64,11 +64,13 @@ export function normalizeModelId(
 }
 
 function resolveFetch(options: CompleteChatOptions): typeof globalThis.fetch {
-    const fetchImpl = options.fetch ?? globalThis.fetch;
-    if (typeof fetchImpl !== 'function') {
+    if (options.fetch) {
+        return options.fetch;
+    }
+    if (typeof globalThis.fetch !== 'function') {
         throw new Error('Global fetch is unavailable; pass options.fetch explicitly.');
     }
-    return fetchImpl;
+    return (input, init) => globalThis.fetch(input, init);
 }
 
 function resolveRequiredKey(
