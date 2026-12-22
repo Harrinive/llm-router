@@ -32,6 +32,118 @@ def _socket_timeout_s(default_timeout_s: float = 90.0) -> float:
     return float(raw) if raw else default_timeout_s
 
 
+def _is_null_only_schema(schema: dict[str, Any]) -> bool:
+    raw_type = schema.get("type")
+    return isinstance(raw_type, str) and raw_type.lower() == "null"
+
+
+def _sanitize_gemini_schema(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+
+    out: dict[str, Any] = {}
+
+    raw_type = raw.get("type")
+    if isinstance(raw_type, str):
+        out["type"] = raw_type
+    elif isinstance(raw_type, list):
+        string_types = [item for item in raw_type if isinstance(item, str)]
+        has_null = any(item.lower() == "null" for item in string_types)
+        non_null = next((item for item in string_types if item.lower() != "null"), None)
+        if non_null is not None:
+            out["type"] = non_null
+        if has_null:
+            out["nullable"] = True
+
+    if isinstance(raw.get("format"), str):
+        out["format"] = raw["format"]
+    if isinstance(raw.get("description"), str):
+        out["description"] = raw["description"]
+    if isinstance(raw.get("nullable"), bool):
+        out["nullable"] = raw["nullable"]
+
+    if isinstance(raw.get("enum"), list):
+        enum_strings = [item for item in raw["enum"] if isinstance(item, str)]
+        if enum_strings:
+            out["enum"] = enum_strings
+    elif isinstance(raw.get("const"), str):
+        out["enum"] = [raw["const"]]
+        if "type" not in out:
+            out["type"] = "string"
+
+    for key in ("minItems", "maxItems"):
+        val = raw.get(key)
+        if isinstance(val, (int, float, str)) and not isinstance(val, bool):
+            out[key] = val
+    for key in ("minimum", "maximum"):
+        val = raw.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            out[key] = val
+
+    if isinstance(raw.get("propertyOrdering"), list):
+        ordering = [item for item in raw["propertyOrdering"] if isinstance(item, str)]
+        if ordering:
+            out["propertyOrdering"] = ordering
+
+    if isinstance(raw.get("items"), dict):
+        out["items"] = _sanitize_gemini_schema(raw["items"])
+
+    sanitized_props: dict[str, dict[str, Any]] | None = None
+    if isinstance(raw.get("properties"), dict):
+        props: dict[str, dict[str, Any]] = {}
+        for key, value in raw["properties"].items():
+            if isinstance(key, str) and isinstance(value, dict):
+                props[key] = _sanitize_gemini_schema(value)
+        if props:
+            sanitized_props = props
+            out["properties"] = props
+
+    if isinstance(raw.get("required"), list):
+        required = [
+            item
+            for item in raw["required"]
+            if isinstance(item, str) and (sanitized_props is None or item in sanitized_props)
+        ]
+        if required:
+            out["required"] = required
+
+    union_variants = raw.get("anyOf") if isinstance(raw.get("anyOf"), list) else raw.get("oneOf")
+    if isinstance(union_variants, list):
+        dict_variants = [item for item in union_variants if isinstance(item, dict)]
+        has_null_branch = any(_is_null_only_schema(branch) for branch in dict_variants)
+        non_null_branches = [
+            sanitized
+            for branch in dict_variants
+            if not _is_null_only_schema(branch)
+            and (sanitized := _sanitize_gemini_schema(branch))
+        ]
+        if has_null_branch and len(non_null_branches) == 1 and "type" not in out:
+            out.update(non_null_branches[0])
+            out["nullable"] = True
+        elif non_null_branches:
+            out["anyOf"] = non_null_branches
+            if has_null_branch:
+                out["nullable"] = True
+
+    return out
+
+
+def _build_function_declaration(tool: ToolDefinition) -> dict[str, Any]:
+    declaration: dict[str, Any] = {
+        "name": tool.name,
+        "description": tool.description,
+    }
+    sanitized = _sanitize_gemini_schema(tool.parameters)
+    is_empty_object = (
+        isinstance(sanitized.get("type"), str)
+        and sanitized["type"].lower() == "object"
+        and not sanitized.get("properties")
+    )
+    if sanitized and not is_empty_object:
+        declaration["parameters"] = sanitized
+    return declaration
+
+
 def _parse_tool_response_content(content: str) -> dict[str, Any]:
     text = content.strip()
     if not text:
@@ -135,7 +247,10 @@ class GeminiProvider:
                     parts.append({"text": message.content})
                 for tc in message.tool_calls:
                     tool_names_by_id[tc.id] = tc.name
-                    parts.append({"functionCall": {"name": tc.name, "args": tc.arguments}})
+                    part: dict[str, Any] = {"functionCall": {"name": tc.name, "args": tc.arguments}}
+                    if tc.thought_signature:
+                        part["thoughtSignature"] = tc.thought_signature
+                    parts.append(part)
                 if parts:
                     contents.append({"role": "model", "parts": parts})
                 continue
@@ -176,14 +291,7 @@ class GeminiProvider:
         if tools:
             payload["tools"] = [
                 {
-                    "functionDeclarations": [
-                        {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.parameters,
-                        }
-                        for tool in tools
-                    ]
+                    "functionDeclarations": [_build_function_declaration(tool) for tool in tools]
                 }
             ]
 
@@ -231,7 +339,16 @@ class GeminiProvider:
                         call_id = raw_id if isinstance(raw_id, str) and raw_id else f"call_{call_counter}"
                         call_counter += 1
                         args = parse_tool_arguments(fc.get("args"), name)
-                        tool_calls.append(ToolCall(id=call_id, name=name, arguments=args))
+                        raw_sig = part.get("thoughtSignature")
+                        thought_sig = raw_sig if isinstance(raw_sig, str) and raw_sig else None
+                        tool_calls.append(
+                            ToolCall(
+                                id=call_id,
+                                name=name,
+                                arguments=args,
+                                thought_signature=thought_sig,
+                            )
+                        )
 
         raw_reason = candidate.get("finishReason")
         stop_reason = raw_reason if isinstance(raw_reason, str) and raw_reason else None

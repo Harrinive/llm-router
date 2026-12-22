@@ -229,4 +229,155 @@ describe('Gemini provider', () => {
             },
         ]);
     });
+
+    it('sanitizes unsupported JSON Schema keywords from tool parameters and preserves thoughtSignature', async () => {
+        const strictTool: ToolDefinition = {
+            name: 'search_docs',
+            description: 'Search docs with strict schema.',
+            parameters: {
+                $schema: 'https://json-schema.org/draft/2020-12/schema',
+                type: 'object',
+                title: 'SearchDocsParams',
+                additionalProperties: false,
+                properties: {
+                    query: {
+                        type: 'string',
+                        description: 'Keywords',
+                        default: 'lamp',
+                    },
+                    filter: {
+                        type: 'object',
+                        additionalProperties: false,
+                        properties: {
+                            category: { type: ['string', 'null'], description: 'Optional category' },
+                            tags: {
+                                type: 'array',
+                                items: { type: 'string', const: 'verified' },
+                                uniqueItems: true,
+                            },
+                        },
+                        required: ['category', 'nonexistent_key'],
+                    },
+                },
+                required: ['query'],
+            },
+        };
+        const noArgTool: ToolDefinition = {
+            name: 'ping',
+            description: 'No arguments.',
+            parameters: {
+                type: 'object',
+                properties: {},
+                additionalProperties: false,
+            },
+        };
+
+        const { fetch, requests } = createMockFetch((_req, index) => {
+            if (index === 0) {
+                return createJsonResponse({
+                    candidates: [
+                        {
+                            content: {
+                                role: 'model',
+                                parts: [
+                                    {
+                                        functionCall: {
+                                            name: 'search_docs',
+                                            args: { query: 'leader' },
+                                        },
+                                        thoughtSignature: 'sig-opaque-123',
+                                    },
+                                ],
+                            },
+                            finishReason: 'STOP',
+                        },
+                    ],
+                });
+            }
+            return createJsonResponse({
+                candidates: [
+                    {
+                        content: { role: 'model', parts: [{ text: 'Found it.' }] },
+                        finishReason: 'STOP',
+                    },
+                ],
+            });
+        });
+
+        const turn1 = await completeChatTurn(
+            { GEMINI_API_KEY: 'gem-key' },
+            [{ role: 'user', content: 'Find leader' }],
+            { model: 'gemini:gemini-2.5-flash', tools: [strictTool, noArgTool], fetch }
+        );
+
+        assert.deepEqual(requests[0]?.body.tools, [
+            {
+                functionDeclarations: [
+                    {
+                        name: 'search_docs',
+                        description: 'Search docs with strict schema.',
+                        parameters: {
+                            type: 'object',
+                            properties: {
+                                query: { type: 'string', description: 'Keywords' },
+                                filter: {
+                                    type: 'object',
+                                    properties: {
+                                        category: {
+                                            type: 'string',
+                                            nullable: true,
+                                            description: 'Optional category',
+                                        },
+                                        tags: {
+                                            type: 'array',
+                                            items: { type: 'string', enum: ['verified'] },
+                                        },
+                                    },
+                                    required: ['category'],
+                                },
+                            },
+                            required: ['query'],
+                        },
+                    },
+                    {
+                        name: 'ping',
+                        description: 'No arguments.',
+                    },
+                ],
+            },
+        ]);
+        assert.deepEqual(turn1.toolCalls, [
+            {
+                id: 'gemini_call_0',
+                name: 'search_docs',
+                arguments: { query: 'leader' },
+                thoughtSignature: 'sig-opaque-123',
+            },
+        ]);
+
+        const turn2 = await completeChatTurn(
+            { GEMINI_API_KEY: 'gem-key' },
+            [
+                { role: 'user', content: 'Find leader' },
+                { role: 'assistant', content: '', toolCalls: turn1.toolCalls },
+                { role: 'tool', toolCallId: 'gemini_call_0', content: '{"hits":1}' },
+            ],
+            { model: 'gemini:gemini-2.5-flash', tools: [strictTool], fetch }
+        );
+
+        assert.equal(turn2.text, 'Found it.');
+        const contents = requests[1]?.body.contents as Array<{
+            role: string;
+            parts: Record<string, unknown>[];
+        }>;
+        assert.deepEqual(contents[1], {
+            role: 'model',
+            parts: [
+                {
+                    functionCall: { name: 'search_docs', args: { query: 'leader' } },
+                    thoughtSignature: 'sig-opaque-123',
+                },
+            ],
+        });
+    });
 });

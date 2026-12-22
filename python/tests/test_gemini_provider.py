@@ -348,3 +348,115 @@ def test_gemini_retries_transient_failure_and_merges_consecutive_tool_messages()
             {"functionResponse": {"name": "weather", "response": {"rain": False}}},
         ],
     }
+
+
+def test_gemini_sanitizes_tool_schemas_and_roundtrips_thought_signature() -> None:
+    provider = GeminiProvider(ModelSpec("gemini", "gemini-2.5-flash"), api_key="gem-key")
+    strict_tool = ToolDefinition(
+        name="search_docs",
+        description="Search docs.",
+        parameters={
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "title": "SearchDocs",
+            "additionalProperties": False,
+            "properties": {
+                "query": {"type": "string", "description": "Keywords", "default": "x"},
+                "category": {"type": ["string", "null"]},
+            },
+            "required": ["query", "missing"],
+        },
+    )
+    empty_tool = ToolDefinition(
+        name="ping",
+        description="Ping.",
+        parameters={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+    captured: list[dict] = []
+
+    def fake_urlopen(req, timeout=None):
+        captured.append(json.loads(req.data.decode("utf-8")))
+        if len(captured) == 1:
+            body = {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "functionCall": {"name": "search_docs", "args": {"query": "a"}},
+                                    "thoughtSignature": "sig-py-1",
+                                }
+                            ],
+                        },
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        else:
+            body = {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "Done."}]},
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        return _FakeHTTPResponse(json.dumps(body).encode("utf-8"))
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with patch("llm_router.providers.gemini.call_with_timeout", side_effect=lambda fn, **_: fn()):
+            with patch("llm_router.providers.gemini.retry_with_backoff", side_effect=lambda fn, **_: fn()):
+                r1 = provider.complete_chat_turn(
+                    [ChatMessage("user", "Find a")],
+                    tools=[strict_tool, empty_tool],
+                )
+                assert r1.tool_calls == (
+                    ToolCall(
+                        id="call_0",
+                        name="search_docs",
+                        arguments={"query": "a"},
+                        thought_signature="sig-py-1",
+                    ),
+                )
+                r2 = provider.complete_chat_turn(
+                    [
+                        ChatMessage("user", "Find a"),
+                        ChatMessage("assistant", "", tool_calls=r1.tool_calls),
+                        ChatMessage("tool", '{"ok": true}', tool_call_id="call_0"),
+                    ],
+                    tools=[strict_tool],
+                )
+                assert r2.text == "Done."
+
+    assert captured[0]["tools"] == [
+        {
+            "functionDeclarations": [
+                {
+                    "name": "search_docs",
+                    "description": "Search docs.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Keywords"},
+                            "category": {"type": "string", "nullable": True},
+                        },
+                        "required": ["query"],
+                    },
+                },
+                {
+                    "name": "ping",
+                    "description": "Ping.",
+                },
+            ]
+        }
+    ]
+    assert captured[1]["contents"][1] == {
+        "role": "model",
+        "parts": [
+            {
+                "functionCall": {"name": "search_docs", "args": {"query": "a"}},
+                "thoughtSignature": "sig-py-1",
+            }
+        ],
+    }

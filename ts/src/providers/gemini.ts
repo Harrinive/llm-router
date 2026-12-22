@@ -49,6 +49,135 @@ function parseFunctionResponsePayload(content: string): Record<string, unknown> 
     return { result: content };
 }
 
+function isNullOnlySchema(schema: Record<string, unknown>): boolean {
+    return typeof schema.type === 'string' && schema.type.toLowerCase() === 'null';
+}
+
+function sanitizeGeminiSchema(raw: unknown): Record<string, unknown> {
+    if (!isRecord(raw)) {
+        return {};
+    }
+
+    const out: Record<string, unknown> = {};
+
+    if (typeof raw.type === 'string') {
+        out.type = raw.type;
+    } else if (Array.isArray(raw.type)) {
+        const stringTypes = raw.type.filter((item): item is string => typeof item === 'string');
+        const hasNull = stringTypes.some((item) => item.toLowerCase() === 'null');
+        const nonNull = stringTypes.find((item) => item.toLowerCase() !== 'null');
+        if (nonNull) {
+            out.type = nonNull;
+        }
+        if (hasNull) {
+            out.nullable = true;
+        }
+    }
+
+    if (typeof raw.format === 'string') out.format = raw.format;
+    if (typeof raw.description === 'string') out.description = raw.description;
+    if (typeof raw.nullable === 'boolean') out.nullable = raw.nullable;
+
+    if (Array.isArray(raw.enum)) {
+        const enumStrings = raw.enum.filter((item): item is string => typeof item === 'string');
+        if (enumStrings.length > 0) {
+            out.enum = enumStrings;
+        }
+    } else if (typeof raw.const === 'string') {
+        out.enum = [raw.const];
+        if (out.type === undefined) {
+            out.type = 'string';
+        }
+    }
+
+    if (typeof raw.minItems === 'number' || typeof raw.minItems === 'string') {
+        out.minItems = raw.minItems;
+    }
+    if (typeof raw.maxItems === 'number' || typeof raw.maxItems === 'string') {
+        out.maxItems = raw.maxItems;
+    }
+    if (typeof raw.minimum === 'number') out.minimum = raw.minimum;
+    if (typeof raw.maximum === 'number') out.maximum = raw.maximum;
+
+    if (Array.isArray(raw.propertyOrdering)) {
+        const ordering = raw.propertyOrdering.filter(
+            (item): item is string => typeof item === 'string'
+        );
+        if (ordering.length > 0) {
+            out.propertyOrdering = ordering;
+        }
+    }
+
+    if (isRecord(raw.items)) {
+        out.items = sanitizeGeminiSchema(raw.items);
+    }
+
+    let sanitizedProperties: Record<string, Record<string, unknown>> | undefined;
+    if (isRecord(raw.properties)) {
+        const props: Record<string, Record<string, unknown>> = {};
+        for (const [key, value] of Object.entries(raw.properties)) {
+            if (isRecord(value)) {
+                props[key] = sanitizeGeminiSchema(value);
+            }
+        }
+        if (Object.keys(props).length > 0) {
+            sanitizedProperties = props;
+            out.properties = props;
+        }
+    }
+
+    if (Array.isArray(raw.required)) {
+        const required = raw.required.filter(
+            (item): item is string =>
+                typeof item === 'string' &&
+                (!sanitizedProperties || Object.prototype.hasOwnProperty.call(sanitizedProperties, item))
+        );
+        if (required.length > 0) {
+            out.required = required;
+        }
+    }
+
+    const unionVariants = Array.isArray(raw.anyOf)
+        ? raw.anyOf
+        : Array.isArray(raw.oneOf)
+          ? raw.oneOf
+          : undefined;
+    if (unionVariants) {
+        const recordVariants = unionVariants.filter(isRecord);
+        const hasNullBranch = recordVariants.some(isNullOnlySchema);
+        const nonNullBranches = recordVariants
+            .filter((branch) => !isNullOnlySchema(branch))
+            .map((branch) => sanitizeGeminiSchema(branch))
+            .filter((branch) => Object.keys(branch).length > 0);
+        if (hasNullBranch && nonNullBranches.length === 1 && out.type === undefined) {
+            Object.assign(out, nonNullBranches[0], { nullable: true });
+        } else if (nonNullBranches.length > 0) {
+            out.anyOf = nonNullBranches;
+            if (hasNullBranch) {
+                out.nullable = true;
+            }
+        }
+    }
+
+    return out;
+}
+
+function buildFunctionDeclaration(tool: ToolDefinition): Record<string, unknown> {
+    const declaration: Record<string, unknown> = {
+        name: tool.name,
+        description: tool.description,
+    };
+    const sanitized = sanitizeGeminiSchema(tool.parameters);
+    const isEmptyObject =
+        typeof sanitized.type === 'string' &&
+        sanitized.type.toLowerCase() === 'object' &&
+        (!isRecord(sanitized.properties) || Object.keys(sanitized.properties).length === 0);
+    if (Object.keys(sanitized).length > 0 && !isEmptyObject) {
+        declaration.parameters = sanitized;
+    }
+    return declaration;
+}
+
 function appendGeminiParts(
     contents: GeminiContent[],
     role: 'user' | 'model',
@@ -83,12 +212,16 @@ function buildRequestBody(config: GeminiRequestConfig): Record<string, unknown> 
             if (message.toolCalls) {
                 for (const toolCall of message.toolCalls) {
                     toolCallIdToName.set(toolCall.id, toolCall.name);
-                    parts.push({
+                    const part: Record<string, unknown> = {
                         functionCall: {
                             name: toolCall.name,
                             args: toolCall.arguments,
                         },
-                    });
+                    };
+                    if (toolCall.thoughtSignature) {
+                        part.thoughtSignature = toolCall.thoughtSignature;
+                    }
+                    parts.push(part);
                 }
             }
             appendGeminiParts(contents, 'model', parts);
@@ -141,11 +274,7 @@ function buildRequestBody(config: GeminiRequestConfig): Record<string, unknown> 
     if (config.tools && config.tools.length > 0) {
         body.tools = [
             {
-                functionDeclarations: config.tools.map((tool) => ({
-                    name: tool.name,
-                    description: tool.description,
-                    parameters: tool.parameters,
-                })),
+                functionDeclarations: config.tools.map((tool) => buildFunctionDeclaration(tool)),
             },
         ];
     }
@@ -213,7 +342,17 @@ function extractCandidateDelta(
                             : `gemini_call_${toolCallCounter.value}`;
                     toolCallCounter.value += 1;
                     const args = isRecord(fc.args) ? fc.args : {};
-                    toolCalls.push({ id, name: fc.name, arguments: args });
+                    const thoughtSignature =
+                        typeof part.thoughtSignature === 'string' &&
+                        part.thoughtSignature.length > 0
+                            ? part.thoughtSignature
+                            : undefined;
+                    toolCalls.push({
+                        id,
+                        name: fc.name,
+                        arguments: args,
+                        ...(thoughtSignature ? { thoughtSignature } : {}),
+                    });
                 }
             }
         }
