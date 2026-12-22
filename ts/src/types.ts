@@ -19,9 +19,15 @@ export type ToolCall = {
     arguments: Record<string, unknown>;
 };
 
+export type ImageAttachment = {
+    mimeType: string;
+    data: string;
+};
+
 export type ChatMessage = {
     role: 'system' | 'user' | 'assistant' | 'tool' | string;
     content: string;
+    images?: readonly ImageAttachment[];
     reasoning?: string;
     toolCalls?: readonly ToolCall[];
     toolCallId?: string;

@@ -229,4 +229,39 @@ describe('Anthropic provider and Cursor lazy loading', () => {
             /@cursor\/sdk/
         );
     });
+
+    it('serializes user image attachments as Anthropic base64 image blocks', async () => {
+        const { fetch, requests } = createMockFetch(() =>
+            createJsonResponse({
+                content: [{ type: 'text', text: 'Nice desk setup.' }],
+                stop_reason: 'end_turn',
+            })
+        );
+
+        const turn = await completeChatTurn(
+            { ANTHROPIC_API_KEY: 'ant-key' },
+            [
+                {
+                    role: 'user',
+                    content: 'Check glare here',
+                    images: [{ mimeType: 'image/webp', data: 'UklGRg==' }],
+                },
+            ],
+            { model: 'anthropic:claude-sonnet-4-6', fetch }
+        );
+
+        assert.equal(turn.text, 'Nice desk setup.');
+        assert.deepEqual(requests[0]?.body.messages, [
+            {
+                role: 'user',
+                content: [
+                    {
+                        type: 'image',
+                        source: { type: 'base64', media_type: 'image/webp', data: 'UklGRg==' },
+                    },
+                    { type: 'text', text: 'Check glare here' },
+                ],
+            },
+        ]);
+    });
 });

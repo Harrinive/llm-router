@@ -18,6 +18,7 @@ export type {
     ChatMessage,
     ChatResult,
     CompleteChatOptions,
+    ImageAttachment,
     LlmProvider,
     LlmRouterEnv,
     ModelSpec,

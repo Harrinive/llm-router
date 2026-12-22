@@ -196,4 +196,37 @@ describe('Gemini provider', () => {
             }
         }, /Gemini request failed \(403\): invalid api key/);
     });
+
+    it('serializes user image attachments as inlineData parts alongside text', async () => {
+        const { fetch, requests } = createMockFetch(() =>
+            createJsonResponse({
+                candidates: [
+                    { content: { parts: [{ text: 'That is a lamp.' }] }, finishReason: 'STOP' },
+                ],
+            })
+        );
+
+        const turn = await completeChatTurn(
+            { GEMINI_API_KEY: 'gem-key' },
+            [
+                {
+                    role: 'user',
+                    content: 'What is this?',
+                    images: [{ mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
+                },
+            ],
+            { model: 'gemini:gemini-2.5-flash', fetch }
+        );
+
+        assert.equal(turn.text, 'That is a lamp.');
+        assert.deepEqual(requests[0]?.body.contents, [
+            {
+                role: 'user',
+                parts: [
+                    { text: 'What is this?' },
+                    { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } },
+                ],
+            },
+        ]);
+    });
 });

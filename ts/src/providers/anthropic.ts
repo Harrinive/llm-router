@@ -98,7 +98,22 @@ function formatMessages(messages: readonly ChatMessage[]): {
 
         const text =
             message.role === 'user' ? message.content : `[${message.role}]\n${message.content}`;
-        appendAnthropicMessage(chatMessages, 'user', text);
+        if (message.images && message.images.length > 0) {
+            const blocks: Record<string, unknown>[] = message.images.map((img) => ({
+                type: 'image',
+                source: {
+                    type: 'base64',
+                    media_type: img.mimeType,
+                    data: img.data,
+                },
+            }));
+            if (text.length > 0) {
+                blocks.push({ type: 'text', text });
+            }
+            appendAnthropicMessage(chatMessages, 'user', blocks);
+        } else {
+            appendAnthropicMessage(chatMessages, 'user', text);
+        }
     }
 
     return {

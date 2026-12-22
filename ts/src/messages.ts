@@ -9,8 +9,17 @@ export function messagesToPrompt(messages: readonly ChatMessage[]): string {
                 parts.push(`[System instructions]\n${content}`);
             }
         } else if (message.role === 'user') {
+            const userParts: string[] = [];
             if (content) {
-                parts.push(content);
+                userParts.push(content);
+            }
+            if (message.images && message.images.length > 0) {
+                for (const img of message.images) {
+                    userParts.push(`[image: ${img.mimeType}]`);
+                }
+            }
+            if (userParts.length > 0) {
+                parts.push(userParts.join('\n'));
             }
         } else {
             const bodyParts: string[] = [];

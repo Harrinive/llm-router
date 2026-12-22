@@ -89,9 +89,20 @@ function formatMessages(
             return formatted;
         }
 
+        const hasImages = Boolean(message.images && message.images.length > 0);
+        const contentPayload: unknown = hasImages
+            ? [
+                  ...(message.content.length > 0 ? [{ type: 'text', text: message.content }] : []),
+                  ...message.images!.map((img) => ({
+                      type: 'image_url',
+                      image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+                  })),
+              ]
+            : message.content;
+
         const formatted: OpenAiFormattedMessage = {
             role: message.role,
-            content: message.content,
+            content: contentPayload,
         };
         if (message.role === 'assistant' && message.reasoning !== undefined) {
             formatted.reasoning_content = message.reasoning;

@@ -113,7 +113,21 @@ function buildRequestBody(config: GeminiRequestConfig): Record<string, unknown> 
 
         const text =
             message.role === 'user' ? message.content : `[${message.role}]\n${message.content}`;
-        appendGeminiParts(contents, 'user', [{ text }]);
+        const userParts: Record<string, unknown>[] = [];
+        if (text.length > 0 || !message.images || message.images.length === 0) {
+            userParts.push({ text });
+        }
+        if (message.images && message.images.length > 0) {
+            for (const img of message.images) {
+                userParts.push({
+                    inlineData: {
+                        mimeType: img.mimeType,
+                        data: img.data,
+                    },
+                });
+            }
+        }
+        appendGeminiParts(contents, 'user', userParts);
     }
 
     const body: Record<string, unknown> = { contents };

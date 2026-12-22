@@ -373,4 +373,35 @@ describe('OpenAI, DeepSeek, OpenRouter, and openai-compat providers', () => {
         const sentMessages = requests[1]?.body.messages as Array<Record<string, unknown>>;
         assert.equal(sentMessages[1]?.reasoning_content, 'Think first. Call weather tool.');
     });
+
+    it('serializes user image attachments as image_url content blocks while leaving text-only turns as strings', async () => {
+        const { fetch, requests } = createMockFetch(() =>
+            createJsonResponse({
+                choices: [{ message: { content: 'Looks good.' }, finish_reason: 'stop' }],
+            })
+        );
+
+        await completeChatTurn(
+            { OPENAI_API_KEY: 'sk-test' },
+            [
+                {
+                    role: 'user',
+                    content: 'Compare this lamp',
+                    images: [{ mimeType: 'image/jpeg', data: '/9j/4AAQ' }],
+                },
+            ],
+            { model: 'openai:gpt-4o', fetch }
+        );
+
+        const sentMessages = requests[0]?.body.messages as Array<Record<string, unknown>>;
+        assert.deepEqual(sentMessages, [
+            {
+                role: 'user',
+                content: [
+                    { type: 'text', text: 'Compare this lamp' },
+                    { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/4AAQ' } },
+                ],
+            },
+        ]);
+    });
 });
